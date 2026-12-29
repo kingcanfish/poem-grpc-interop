@@ -1,0 +1,6 @@
+# Replaces the branch that is tested with poem-web/poem's master, the commit the
+# branch starts from: cargo --config master.toml build --no-default-features
+[patch."https://github.com/kingcanfish/poem"]
+poem = { git = "https://github.com/poem-web/poem", rev = "eddf799728955fa183835ebadd5b834b9ad903d3" }
+poem-grpc = { git = "https://github.com/poem-web/poem", rev = "eddf799728955fa183835ebadd5b834b9ad903d3" }
+poem-grpc-build = { git = "https://github.com/poem-web/poem", rev = "eddf799728955fa183835ebadd5b834b9ad903d3" }

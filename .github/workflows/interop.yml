@@ -1,0 +1,72 @@
+name: gRPC interop
+
+on:
+  push:
+    branches:
+      - main
+  pull_request: {}
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  interop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Go, Java, Maven, Python and OpenSSL are part of the image.
+      - name: Install Rust and protoc
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Download and build
+        run: ./setup.sh
+      - name: Test the pull requests
+        run: |
+          commit=$(sed -n 's/.*kingcanfish\/poem?.*#\(.*\)"/\1/p' poem/Cargo.lock | head -n 1)
+          echo "## With the pull requests ($commit)" >> "$GITHUB_STEP_SUMMARY"
+          ./run.py
+
+      # The same tests without the pull requests, which don't have to pass.
+      - name: Test master for comparison
+        if: always()
+        run: |
+          (cd poem && cargo --config master.toml build --release --no-default-features)
+          echo "## Without them (master)" >> "$GITHUB_STEP_SUMMARY"
+          ./run.py --report
+
+      - name: Show the logs
+        if: failure()
+        run: tail -n 30 build/*.log build/logs/*.log
+
+  # What Poem's CI runs for poem-grpc.
+  checks:
+    runs-on: ubuntu-24.04
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: kingcanfish/poem
+          ref: grpc-interop
+          persist-credentials: false
+      - name: Install Rust and protoc
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup toolchain install 1.94.0 --profile minimal
+          rustup default stable
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - run: cargo clippy --all-features
+        working-directory: poem-grpc
+      - run: cargo test --all-features
+        working-directory: poem-grpc
+      - run: cargo test --no-default-features --lib
+        working-directory: poem-grpc
+      - run: cargo +1.94.0 check -p poem-grpc --all-features --all-targets
+      - run: cargo clippy
+        working-directory: examples

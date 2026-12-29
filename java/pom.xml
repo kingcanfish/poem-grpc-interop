@@ -1,0 +1,26 @@
+<!-- The interop client and server of grpc-java, for setup.sh. -->
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>poem</groupId>
+  <artifactId>poem-grpc-interop</artifactId>
+  <version>0</version>
+  <dependencies>
+    <dependency>
+      <groupId>io.grpc</groupId>
+      <artifactId>grpc-interop-testing</artifactId>
+      <version>1.86.0</version>
+      <exclusions>
+        <!-- Has classes of protobuf-java too, which break the server. -->
+        <exclusion>
+          <groupId>com.google.protobuf</groupId>
+          <artifactId>protobuf-javalite</artifactId>
+        </exclusion>
+      </exclusions>
+    </dependency>
+    <dependency>
+      <groupId>io.grpc</groupId>
+      <artifactId>grpc-netty-shaded</artifactId>
+      <version>1.86.0</version>
+    </dependency>
+  </dependencies>
+</project>

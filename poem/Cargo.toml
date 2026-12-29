@@ -1,0 +1,25 @@
+[package]
+name = "poem-grpc-interop"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["timeout", "trailers"]
+# APIs that older versions of poem-grpc don't have.
+timeout = []
+trailers = []
+
+[dependencies]
+async-stream = "0.3"
+futures-util = "0.3"
+poem = { git = "https://github.com/kingcanfish/poem", branch = "grpc-interop", features = ["rustls"] }
+poem-grpc = { git = "https://github.com/kingcanfish/poem", branch = "grpc-interop", features = ["deflate", "gzip"] }
+prost = "0.14"
+prost-types = "0.14"
+rustls = "0.23"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+
+[build-dependencies]
+poem-grpc-build = { git = "https://github.com/kingcanfish/poem", branch = "grpc-interop" }
