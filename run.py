@@ -83,11 +83,19 @@ EXPECTED_FAILURES |= {
 }
 
 # (group, case) -> (error, why it may fail with it, depending on the timing).
+SMALL_FRAMES = (
+    "too_many_data_frames",
+    "the client reads small frames too late, see README.md",
+)
 KNOWN_RACES = {
     ("poem → grpc-java", "many_deadlines"): (
         "unspecific protocol error detected",
         "grpc-java sends HEADERS after RST_STREAM, see README.md",
     ),
+    ("poem → grpc-go", "many_small_responses"): SMALL_FRAMES,
+    ("poem → grpc-java", "many_small_responses"): SMALL_FRAMES,
+    ("poem → grpc's HTTP/2 server", "data_frame_padding"): SMALL_FRAMES,
+    ("poem → grpc's HTTP/2 server", "no_df_padding_sanity_test"): SMALL_FRAMES,
 }
 
 
@@ -294,7 +302,8 @@ def main():
             if ok:
                 error = "passed, but isn't expected to"
             elif reason:
-                error = f"expected: {reason}. `{error}`"
+                kind = "known race" if reason == race else "expected"
+                error = f"{kind}: {reason}. `{error}`"
             else:
                 error = f"`{error}`"
             unexpected += ok or reason is None
