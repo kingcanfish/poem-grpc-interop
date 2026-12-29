@@ -82,6 +82,14 @@ EXPECTED_FAILURES |= {
     ): "h2 limits unread small frames, see the docs of `RouteGrpc`",
 }
 
+# (group, case) -> (error, why it may fail with it, depending on the timing).
+KNOWN_RACES = {
+    ("poem → grpc-java", "many_deadlines"): (
+        "unspecific protocol error detected",
+        "grpc-java sends HEADERS after RST_STREAM, see README.md",
+    ),
+}
+
 
 class Servers:
     def __init__(self):
@@ -277,6 +285,9 @@ def main():
             ok, error = result.result()
             passed += ok
             reason = None if args.report else EXPECTED_FAILURES.get((group, case))
+            known_error, race = KNOWN_RACES.get((group, case), (None, None))
+            if not ok and not args.report and known_error and known_error in error:
+                reason = race
             if ok and reason is None:
                 continue
             error = error.replace("|", "\\|")[:300]

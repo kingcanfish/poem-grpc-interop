@@ -19,7 +19,7 @@ Tests passed, with 1.86.0 of grpc-go and grpc-java:
 | grpc-java → poem, gzip | 17 / 18 | 18 / 18 |
 | poem → grpc-go | 17 / 20 | 20 / 20 |
 | poem → grpc-go, TLS | 2 / 2 | 2 / 2 |
-| poem → grpc-java | 5 / 24 | 22 / 24 |
+| poem → grpc-java | 5 / 24 | 22 / 24, or 21 (see below) |
 | poem → poem | 13 / 20 | 20 / 20 |
 | poem → poem, gzip | 2 / 4 | 4 / 4 |
 | poem → grpc's HTTP/2 server | 3 / 8 | 8 / 8 |
@@ -43,6 +43,24 @@ runs both, and lists every failure in its summary.
   it passes, as the docs of `RouteGrpc` explain.
 
 `run.py` expects these failures, and fails if one of them passes.
+
+`many_deadlines` with a grpc-java server **sometimes** fails, mostly on a busy
+machine, with `connection error detected: unspecific protocol error detected`.
+When the server is the first to see that a deadline has passed, it sends
+RST_STREAM and then, sometimes, HEADERS on the same stream, which HTTP/2
+forbids. h2, which poem uses, closes the connection for it, as
+[RFC 9113](https://www.rfc-editor.org/rfc/rfc9113#section-5.1) allows, and the
+next call on it fails. In 127 of 178 runs under load this happened, each time with these
+frames on the stream (`>` from the client, `<` from the server):
+
+```text
+> HEADERS
+< RST_STREAM CANCEL
+< HEADERS END_STREAM
+```
+
+`poem-grpc` can't prevent this. `run.py` accepts this error in this case, and no
+other.
 
 ### What isn't tested
 
