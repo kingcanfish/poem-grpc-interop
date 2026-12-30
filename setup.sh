@@ -41,7 +41,7 @@ go_programs() {
         for program in client server http2; do
             go build -o "../build/go/$program" "google.golang.org/grpc/interop/$program"
         done
-        go build -o ../build/go/small ./small
+        go build -o ../build/go/ ./small ./streams ./recorder
     )
 }
 

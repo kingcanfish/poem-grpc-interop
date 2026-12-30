@@ -6,7 +6,8 @@
 //! The cases are those of
 //! <https://github.com/grpc/grpc/blob/master/doc/interop-test-descriptions.md>
 //! and <https://github.com/grpc/grpc/blob/master/doc/http2-interop-test-descriptions.md>,
-//! and a few of its own, starting with `many_` or `concurrent_`.
+//! and some of its own: those starting with `many_` or `concurrent_`, and those
+//! after `half_duplex`.
 
 use std::{
     process::ExitCode,
@@ -19,7 +20,7 @@ use poem_grpc::{
     ClientConfig, Code, CompressionEncoding, Request, Response, Status, Streaming,
     client::GrpcClient, codec::ProstCodec,
 };
-use poem_grpc_interop::{ECHO_INITIAL, ECHO_TRAILING, payload, pb::*};
+use poem_grpc_interop::{CALL_ID, CALL_OUTCOME, ECHO_INITIAL, ECHO_TRAILING, payload, pb::*};
 use rustls::{
     RootCertStore,
     pki_types::{CertificateDer, pem::PemObject},
@@ -93,6 +94,32 @@ fn open_request(
     request: StreamingOutputCallRequest,
 ) -> Request<Streaming<StreamingOutputCallRequest>> {
     Request::new_streaming(stream::iter([Ok(request)]).chain(stream::pending()))
+}
+
+const ABORTED: &str = "aborted after some messages";
+
+fn aborted() -> Status {
+    Status::new(Code::Aborted).with_message(ABORTED)
+}
+
+fn check_aborted(call: &str, status: Option<Status>) -> CaseResult {
+    let status = status.ok_or(format!("{call}: no error"))?;
+    check!(
+        status.code() == Code::Aborted && status.message() == Some(ABORTED),
+        "{call}: {}",
+        describe(status)
+    );
+    Ok(())
+}
+
+/// Each process runs one case that needs an ID.
+fn call_id() -> String {
+    format!("poem-{}", std::process::id())
+}
+
+fn with_id<T>(mut request: Request<T>) -> Request<T> {
+    request.metadata_mut().insert(CALL_ID, call_id());
+    request
 }
 
 fn config(uri: &str) -> ClientConfig {
@@ -171,6 +198,15 @@ impl Cases {
             "many_small_requests" => self.many_small_requests().await,
             "many_small_responses" => self.many_small_responses().await,
             "many_deadlines" => self.many_deadlines().await,
+            "half_duplex" => self.half_duplex().await,
+            "error_in_request" => self.error_in_request().await,
+            "error_in_response" => self.error_in_response().await,
+            "server_sees_request_error" => self.server_sees_request_error().await,
+            "server_sees_cancel_after_begin" => self.server_sees_cancel_after_begin().await,
+            "server_sees_cancel_after_first_response" => {
+                self.server_sees_cancel_after_first_response().await
+            }
+            "server_sees_cancel_of_responses" => self.server_sees_cancel_of_responses().await,
             _ => Err("unknown case".to_string()),
         }
     }
@@ -585,6 +621,170 @@ impl Cases {
     #[cfg(not(feature = "timeout"))]
     async fn many_deadlines(&self) -> CaseResult {
         Err("this version has no timeouts".to_string())
+    }
+
+    /// The server answers once the client has sent all its messages.
+    async fn half_duplex(&self) -> CaseResult {
+        let (requests, receiver) = tokio::sync::mpsc::unbounded_channel();
+        for size in [31415, 9, 2653, 58979] {
+            let request = output_request(&[size], 27182);
+            requests.send(Ok(request)).map_err(|_| "no receiver")?;
+        }
+        let request = Request::new_streaming(UnboundedReceiverStream::new(receiver));
+        let mut first_response = Box::pin(async {
+            let response = self.client.half_duplex_call(request).await?;
+            let mut responses = response.into_inner();
+            Ok((responses.try_next().await?, responses))
+        });
+        let early = timeout(Duration::from_millis(300), &mut first_response).await;
+        check!(early.is_err(), "an answer before the request ended");
+        drop(requests);
+        let (first, responses) = first_response.await.map_err(describe)?;
+        let rest = output_sizes(Ok(Response::new(responses))).await;
+        let sizes = (first.as_ref().map(output_size), rest.map_err(describe)?);
+        check!(
+            sizes == (Some(31415), vec![9, 2653, 58979]),
+            "responses of {sizes:?}"
+        );
+        Ok(())
+    }
+
+    /// A call fails with the error that its request stream ends with.
+    async fn error_in_request(&self) -> CaseResult {
+        let requests = [
+            Ok(input_request(27182)),
+            Ok(input_request(8)),
+            Err(aborted()),
+        ];
+        let request = Request::new_streaming(stream::iter(requests));
+        let response = self.client.streaming_input_call(request).await;
+        check_aborted("client streaming", response.err())?;
+
+        let (requests, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let send = |request| requests.send(request).map_err(|_| "the request ended");
+        send(Ok(output_request(&[31415], 27182)))?;
+        let request = Request::new_streaming(UnboundedReceiverStream::new(receiver));
+        let response = self.client.full_duplex_call(request).await;
+        let mut responses = response.map_err(describe)?.into_inner();
+        let response = responses.try_next().await.map_err(describe)?;
+        check!(response.is_some(), "no response");
+        send(Err(aborted()))?;
+        check_aborted("bidirectional", responses.try_next().await.err())?;
+        self.large_unary().await
+    }
+
+    /// The server fails a call after it has sent messages.
+    async fn error_in_response(&self) -> CaseResult {
+        let (requests, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let send = |request| requests.send(Ok(request)).map_err(|_| "the request ended");
+        send(output_request(&[31415, 9], 27182))?;
+        let request = Request::new_streaming(UnboundedReceiverStream::new(receiver));
+        let response = self.client.full_duplex_call(request).await;
+        let mut responses = response.map_err(describe)?.into_inner();
+        for expected in [31415, 9] {
+            let response = responses.try_next().await.map_err(describe)?;
+            let size = response.as_ref().map(output_size);
+            check!(size == Some(expected), "response of {size:?} bytes");
+        }
+        send(StreamingOutputCallRequest {
+            response_status: Some(EchoStatus {
+                code: 10,
+                message: ABORTED.to_string(),
+            }),
+            ..Default::default()
+        })?;
+        check_aborted("the call", responses.try_next().await.err())?;
+        self.large_unary().await
+    }
+
+    /// Asks the server how the call with this process's ID is going.
+    async fn outcome(&self) -> Result<String, String> {
+        let mut request = Request::new(Empty {});
+        request.metadata_mut().insert(CALL_OUTCOME, call_id());
+        let response = self.client.empty_call(request).await.map_err(describe)?;
+        let outcome = response.metadata().get(CALL_OUTCOME);
+        Ok(outcome.ok_or("this server records no calls")?.to_string())
+    }
+
+    /// Waits until the outcome isn't `current` anymore, and checks what it is.
+    async fn wait_for_outcome(&self, current: &str, expected: &str) -> CaseResult {
+        let start = Instant::now();
+        loop {
+            let outcome = self.outcome().await?;
+            if outcome != current || start.elapsed() > Duration::from_secs(5) {
+                check!(outcome == expected, "the call is {outcome} for the server");
+                return Ok(());
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn wait_until_running(&self) -> CaseResult {
+        self.wait_for_outcome("unknown", "running").await
+    }
+
+    async fn wait_until_aborted(&self) -> CaseResult {
+        self.wait_for_outcome("running", "aborted").await
+    }
+
+    /// The server must not take the messages before the error for all of them.
+    async fn server_sees_request_error(&self) -> CaseResult {
+        let (requests, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let send = |request| requests.send(request).map_err(|_| "the request ended");
+        send(Ok(input_request(27182)))?;
+        let request = with_id(Request::new_streaming(UnboundedReceiverStream::new(
+            receiver,
+        )));
+        let fail = async {
+            self.wait_until_running().await?;
+            Ok::<_, String>(send(Err(aborted()))?)
+        };
+        let (response, failed) = tokio::join!(self.client.streaming_input_call(request), fail);
+        failed?;
+        check_aborted("the call", response.err())?;
+        self.wait_until_aborted().await
+    }
+
+    async fn server_sees_cancel_after_begin(&self) -> CaseResult {
+        let request = with_id(Request::new_streaming(stream::pending()));
+        let mut call = Box::pin(self.client.streaming_input_call(request));
+        tokio::select! {
+            _ = &mut call => return Err("the call ended".to_string()),
+            running = self.wait_until_running() => running?,
+        }
+        drop(call);
+        self.wait_until_aborted().await
+    }
+
+    async fn server_sees_cancel_after_first_response(&self) -> CaseResult {
+        let request = with_id(open_request(output_request(&[31415], 27182)));
+        let response = self.client.full_duplex_call(request).await;
+        self.cancel_responses(response).await
+    }
+
+    /// Unlike in the case before, the request has ended.
+    async fn server_sees_cancel_of_responses(&self) -> CaseResult {
+        let parameters = ResponseParameters {
+            size: 9,
+            interval_us: 10_000,
+            ..Default::default()
+        };
+        let request = with_id(Request::new(StreamingOutputCallRequest {
+            response_parameters: vec![parameters; 6000],
+            ..Default::default()
+        }));
+        let response = self.client.streaming_output_call(request).await;
+        self.cancel_responses(response).await
+    }
+
+    /// Drops a response after its first message.
+    async fn cancel_responses(&self, response: Result<Response<Outputs>, Status>) -> CaseResult {
+        let mut responses = response.map_err(describe)?.into_inner();
+        let response = responses.try_next().await.map_err(describe)?;
+        check!(response.is_some(), "no response");
+        self.wait_until_running().await?;
+        drop(responses);
+        self.wait_until_aborted().await
     }
 }
 

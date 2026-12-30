@@ -50,6 +50,15 @@ LOAD = [
     "many_small_responses",
     "many_deadlines",
 ]
+# Streams that end early or out of turn, which the official cases don't check.
+STREAMS = ["half_duplex", "error_in_request", "error_in_response"]
+# These need a server that records how a call ends.
+SERVER_SEES = [
+    "server_sees_request_error",
+    "server_sees_cancel_after_begin",
+    "server_sees_cancel_after_first_response",
+    "server_sees_cancel_of_responses",
+]
 # In the order of the ports that the HTTP/2 server gives them.
 HTTP2 = [
     "data_frame_padding",
@@ -210,6 +219,7 @@ def start_servers(servers):
         ),
         "go": servers.start("go", [GO / "server", "--port={port}"]),
         "go-tls": servers.start("go-tls", [GO / "server", "--port={port}", "--use_tls", *tls]),
+        "go-recorder": servers.start("go-recorder", [GO / "recorder", "127.0.0.1:{port}"]),
         "java": servers.start("java", java),
         "java-2": servers.start("java-2", [*java, "--max_concurrent_streams_limit=2"]),
         "http2": servers.start("http2", http2, ports=len(HTTP2)),
@@ -236,6 +246,12 @@ def groups(ports):
         "grpc-go → poem": [
             *((case, go_client(ports["poem"], case)) for case in CASES + SOAK),
             (small, ([GO / "small", f"127.0.0.1:{ports['poem-slow-window']}"], None)),
+            # A Go client can only cancel a request, not end it with an error.
+            *(
+                (case, ([GO / "streams", f"127.0.0.1:{ports['poem']}", case], None))
+                for case in STREAMS + SERVER_SEES
+                if "request" not in case
+            ),
         ],
         "grpc-go → poem, TLS": [
             (case, go_client(ports["poem-tls"], case, *go_tls)) for case in CASES + SOAK
@@ -243,13 +259,14 @@ def groups(ports):
         "grpc-java → poem, gzip": [
             (case, java_client(ports["poem-gzip"], case)) for case in CASES + COMPRESSED
         ],
-        "poem → grpc-go": poem("go", CASES + SOAK + LOAD),
+        "poem → grpc-go": poem("go", CASES + SOAK + LOAD + STREAMS)
+        + poem("go-recorder", SERVER_SEES),
         "poem → grpc-go, TLS": [
             (case, poem_client(f"https://localhost:{ports['go-tls']}", case, ca))
-            for case in ["large_unary", "ping_pong"]
+            for case in ["large_unary", "client_streaming", "server_streaming", "ping_pong"]
         ],
-        "poem → grpc-java": poem("java", CASES + SOAK + COMPRESSED + LOAD),
-        "poem → poem": poem("poem", CASES + SOAK + LOAD),
+        "poem → grpc-java": poem("java", CASES + SOAK + COMPRESSED + LOAD + STREAMS),
+        "poem → poem": poem("poem", CASES + SOAK + LOAD + STREAMS + SERVER_SEES),
         "poem → poem, gzip": poem("poem-gzip", COMPRESSED),
         "poem → grpc's HTTP/2 server": [
             (case, poem_client(f"http://127.0.0.1:{port}", case)) for case, port in http2_ports

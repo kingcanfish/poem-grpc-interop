@@ -3,7 +3,11 @@
 //!
 //! See <https://github.com/grpc/grpc/blob/master/doc/interop-test-descriptions.md#server>
 
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use futures_util::TryStreamExt;
 use poem::{
@@ -13,11 +17,50 @@ use poem::{
 use poem_grpc::{
     Code, CompressionEncoding, Metadata, Request, Response, RouteGrpc, Status, Streaming,
 };
-use poem_grpc_interop::{ECHO_INITIAL, ECHO_TRAILING, payload, pb::*};
+use poem_grpc_interop::{CALL_ID, CALL_OUTCOME, ECHO_INITIAL, ECHO_TRAILING, payload, pb::*};
 
 struct Interop {
     /// How long a streaming request is left unread.
     delay: Duration,
+    outcomes: Outcomes,
+}
+
+/// How the calls with a [`CALL_ID`] ended.
+type Outcomes = Arc<Mutex<HashMap<String, &'static str>>>;
+
+/// Records the outcome of a call: `aborted` if this is dropped before
+/// `complete` is called, because the handler failed or was dropped itself.
+struct Call {
+    id: Option<String>,
+    outcomes: Outcomes,
+}
+
+impl Call {
+    fn start(outcomes: &Outcomes, metadata: &Metadata) -> Self {
+        let call = Self {
+            id: metadata.get(CALL_ID).map(ToString::to_string),
+            outcomes: outcomes.clone(),
+        };
+        call.record("running");
+        call
+    }
+
+    fn record(&self, outcome: &'static str) {
+        if let Some(id) = &self.id {
+            self.outcomes.lock().unwrap().insert(id.clone(), outcome);
+        }
+    }
+
+    fn complete(mut self) {
+        self.record("completed");
+        self.id = None;
+    }
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        self.record("aborted");
+    }
 }
 
 /// Fails the call if the client asks for it.
@@ -73,8 +116,14 @@ async fn output(params: ResponseParameters) -> StreamingOutputCallResponse {
 }
 
 impl TestService for Interop {
-    async fn empty_call(&self, _request: Request<Empty>) -> Result<Response<Empty>, Status> {
-        Ok(Response::new(Empty {}))
+    async fn empty_call(&self, request: Request<Empty>) -> Result<Response<Empty>, Status> {
+        let mut response = Response::new(Empty {});
+        if let Some(id) = request.metadata().get(CALL_OUTCOME) {
+            let outcome = self.outcomes.lock().unwrap().get(id).copied();
+            let outcome = outcome.unwrap_or("unknown");
+            response.metadata_mut().insert(CALL_OUTCOME, outcome);
+        }
+        Ok(response)
     }
 
     async fn unary_call(
@@ -104,11 +153,13 @@ impl TestService for Interop {
         request: Request<StreamingOutputCallRequest>,
     ) -> Result<Response<Streaming<StreamingOutputCallResponse>>, Status> {
         let metadata = request.metadata().clone();
+        let call = Call::start(&self.outcomes, &metadata);
         let request = request.into_inner();
         let stream = async_stream::try_stream! {
             for params in request.response_parameters {
                 yield output(params).await;
             }
+            call.complete();
         };
         Ok(echo_metadata(&metadata, Response::new_streaming(stream)))
     }
@@ -117,14 +168,16 @@ impl TestService for Interop {
         &self,
         request: Request<Streaming<StreamingInputCallRequest>>,
     ) -> Result<Response<StreamingInputCallResponse>, Status> {
-        tokio::time::sleep(self.delay).await;
         let metadata = request.metadata().clone();
+        let call = Call::start(&self.outcomes, &metadata);
+        tokio::time::sleep(self.delay).await;
         let mut requests = request.into_inner();
         let mut size = 0;
         while let Some(request) = requests.try_next().await? {
             check_compressed(&metadata, &request.expect_compressed)?;
             size += request.payload.map_or(0, |payload| payload.body.len());
         }
+        call.complete();
         Ok(Response::new(StreamingInputCallResponse {
             aggregated_payload_size: size as i32,
         }))
@@ -135,6 +188,7 @@ impl TestService for Interop {
         request: Request<Streaming<StreamingOutputCallRequest>>,
     ) -> Result<Response<Streaming<StreamingOutputCallResponse>>, Status> {
         let metadata = request.metadata().clone();
+        let call = Call::start(&self.outcomes, &metadata);
         let mut requests = request.into_inner();
         let stream = async_stream::try_stream! {
             while let Some(request) = requests.try_next().await? {
@@ -143,15 +197,23 @@ impl TestService for Interop {
                     yield output(params).await;
                 }
             }
+            call.complete();
         };
         Ok(echo_metadata(&metadata, Response::new_streaming(stream)))
     }
 
+    /// Only answers once it has all requests.
     async fn half_duplex_call(
         &self,
         request: Request<Streaming<StreamingOutputCallRequest>>,
     ) -> Result<Response<Streaming<StreamingOutputCallResponse>>, Status> {
-        self.full_duplex_call(request).await
+        let requests = request.into_inner();
+        Ok(Response::new_streaming(async_stream::try_stream! {
+            let requests: Vec<_> = requests.try_collect().await?;
+            for params in requests.into_iter().flat_map(|request| request.response_parameters) {
+                yield output(params).await;
+            }
+        }))
     }
 }
 
@@ -163,6 +225,7 @@ async fn main() -> std::io::Result<()> {
     let delay = option("delay=").map_or(0, |ms| ms.parse().unwrap());
     let mut service = TestServiceServer::new(Interop {
         delay: Duration::from_millis(delay),
+        outcomes: Outcomes::default(),
     })
     .accept_compressed([CompressionEncoding::GZIP, CompressionEncoding::DEFLATE]);
     if args.iter().any(|arg| arg == "gzip") {

@@ -14,13 +14,13 @@ Tests passed on an idle machine, with 1.86.0 of grpc-go and grpc-java:
 
 | Client → server | `master` | With the pull requests |
 | --- | --- | --- |
-| grpc-go → poem | 16 / 17 | 17 / 17 |
+| grpc-go → poem | 21 / 22 | 22 / 22 |
 | grpc-go → poem, TLS | 15 / 16 | 16 / 16 |
 | grpc-java → poem, gzip | 17 / 18 | 18 / 18 |
-| poem → grpc-go | 17 / 20 | 20 / 20 |
-| poem → grpc-go, TLS | 2 / 2 | 2 / 2 |
-| poem → grpc-java | 5 / 24 | 22 / 24 |
-| poem → poem | 13 / 20 | 20 / 20 |
+| poem → grpc-go | 21 / 27 | 27 / 27 |
+| poem → grpc-go, TLS | 4 / 4 | 4 / 4 |
+| poem → grpc-java | 5 / 27 | 25 / 27 |
+| poem → poem | 17 / 27 | 27 / 27 |
 | poem → poem, gzip | 2 / 4 | 4 / 4 |
 | poem → grpc's HTTP/2 server | 3 / 8 | 8 / 8 |
 
@@ -28,6 +28,31 @@ Tests passed on an idle machine, with 1.86.0 of grpc-go and grpc-java:
 It has no API for timeouts and trailers, so the cases that need one count as
 failed. The [workflow](https://github.com/kingcanfish/poem-grpc-interop/actions/workflows/interop.yml)
 runs both, and lists every failure in its summary.
+
+### Streams
+
+All kinds of streaming calls are tested, with poem as the client and as the
+server. Besides the official cases, there are some of our own for streams that end
+early or out of turn:
+
+| Case | Checks |
+| --- | --- |
+| `half_duplex` | the server answers only after the last request message |
+| `error_in_request` | a call fails with the error that its request stream ends with |
+| `error_in_response` | the messages before an error arrive, and then the error |
+| `server_sees_request_error` | the server doesn't take a request that ends with an error for a complete one |
+| `server_sees_cancel_after_begin` | the server's handler stops when a client stream is cancelled |
+| `server_sees_cancel_after_first_response` | the same for a bidirectional stream, with its request still open |
+| `server_sees_cancel_of_responses` | the same for a server stream |
+
+On `master`, a poem client ends a request cleanly when its stream fails, and the
+call succeeds (fixed in #1241). When a bidirectional call is cancelled, the
+server's handler goes on as long as the request is open (fixed in #1281).
+
+The `server_sees_` cases need a server that records how its calls end, so they
+run with poem and with grpc-go's test server plus an interceptor (`go/recorder`),
+but not with grpc-java. A grpc-go client runs all of these cases against poem but
+the two about request errors: it can only cancel a request.
 
 ### What still fails
 
@@ -76,7 +101,8 @@ server):
 
 - Whether a single message was compressed: `poem-grpc` doesn't tell.
 - The status of a cancelled call: a poem client cancels it by dropping it. The
-  tests check that the connection can still be used.
+  tests check that the connection can still be used, and that the server notices.
+- The cases above for streams with a grpc-java client.
 - Authentication, ORCA and xDS, which `poem-grpc` doesn't have.
 
 ## Pull requests
@@ -131,8 +157,9 @@ cd .. && ./run.py --report
 ## Files
 
 - `poem/`: the client and server of the interop tests, with `poem-grpc`.
-- `go/`: the versions of grpc-go's programs, and `small/`, which sends many small
-  messages.
+- `go/`: the versions of grpc-go's programs, and our own: `small/` sends many small
+  messages, `streams/` has the cases for streams, and `recorder/` is the server
+  that records how calls end.
 - `java/`: the versions of grpc-java's programs.
 - `http2_server/`: the changes that grpc's HTTP/2 test server needs to run with
   Python 3.
@@ -141,8 +168,8 @@ cd .. && ./run.py --report
 The test cases are described in grpc's
 [interop](https://github.com/grpc/grpc/blob/master/doc/interop-test-descriptions.md)
 and [HTTP/2 interop](https://github.com/grpc/grpc/blob/master/doc/http2-interop-test-descriptions.md)
-documents. `concurrent_large_unary`, the `many_` cases and the small messages of
-grpc-go are our own.
+documents. `concurrent_large_unary`, the `many_` cases, the small messages of grpc-go
+and the cases listed under [Streams](#streams) are our own.
 
 `http2_server/python3.patch` contains lines of
 [grpc/grpc](https://github.com/grpc/grpc/tree/master/test/http2_test), copyright
